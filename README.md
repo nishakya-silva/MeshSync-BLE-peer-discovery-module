@@ -1,87 +1,96 @@
-# Testing the BLE Module in Isolation — Step by Step
+# MeshSync BLE Peer Discovery Module
 
-## What You'll Need
-- Two physical Android phones (Android 8.0+), both with Bluetooth and Location turned on
-- A laptop with React Native's environment set up (Node, Android Studio/SDK, a USB cable or both phones on the same Wi-Fi for wireless debugging)
-- Both phones need to be within a few meters of each other for the first test
+## Architecture Overview
 
-## Step 1 — Scaffold a Throwaway Test Project
+```
+                 ┌─────────────────────────────┐
+                 │   PeerDiscoveryManager       │  ← app calls start()/stop() here
+                 │   (orchestrates both roles)  │
+                 └───────────┬──────────┬───────┘
+                              │          │
+                 ┌────────────▼─┐   ┌────▼─────────────┐
+                 │ BlePeerScanner│   │ BlePeerAdvertiser │
+                 │  (central)    │   │  (peripheral)     │
+                 │  ble-plx      │   │  ble-advertiser    │
+                 └───────────────┘   └───────────────────┘
+```
 
-Don't build this inside your real MeshSync repo yet — keep it completely separate so nothing about this experiment risks your actual project structure.
+Every MeshSync device runs **both** roles at once:
+- **Central (scanner):** looks for other MeshSync devices nearby, connects briefly, pulls their data.
+- **Peripheral (advertiser):** broadcasts its own presence and serves its own data when a peer connects to *it*.
+
+This is what makes it a true mesh rather than a one-directional broadcast — every device is simultaneously findable and finding.
+
+## Required Packages
 
 ```bash
-npx react-native init BleTestHarness
-cd BleTestHarness
 npm install react-native-ble-plx react-native-ble-advertiser
-cd ios && pod install && cd ..   # skip this if you're only testing Android for now
+cd ios && pod install
 ```
 
-## Step 2 — Copy In the Module Files
+## Required Permissions
 
-Copy these files (already generated) into `BleTestHarness/ble/`:
-- `constants.ts`
-- `chunking.ts`
-- `scanner.ts`
-- `advertiser.ts`
-- `peerDiscoveryManager.ts`
-
-Then replace the project's default `App.tsx` with `TestHarness.App.tsx` (rename it to `App.tsx`).
-
-## Step 3 — Add Permissions
-
-Follow the Android permission block from the module's `README.md` — add those lines to `android/app/src/main/AndroidManifest.xml`.
-
-## Step 4 — Build to Both Phones
-
-```bash
-# Phone 1 connected via USB:
-npx react-native run-android --deviceId=<phone1-id>
-
-# Phone 2 connected via USB (or switch cables):
-npx react-native run-android --deviceId=<phone2-id>
+**Android** (`android/app/src/main/AndroidManifest.xml`):
+```xml
+<uses-permission android:name="android.permission.BLUETOOTH_SCAN" />
+<uses-permission android:name="android.permission.BLUETOOTH_ADVERTISE" />
+<uses-permission android:name="android.permission.BLUETOOTH_CONNECT" />
+<uses-permission android:name="android.permission.ACCESS_FINE_LOCATION" />
+<!-- ACCESS_FINE_LOCATION is required by Android for BLE scanning even
+     though MeshSync doesn't use it for anything else -- this is an
+     Android OS requirement, not a MeshSync design choice, and should
+     be explained to users in the permission-request rationale text. -->
 ```
 
-Use `adb devices` to list connected device IDs if you're not sure of them.
+For background scanning, you'll also need a **Foreground Service** declaration (see SRS "Foreground Service" definition) — this keeps BLE scanning alive when the app isn't in the foreground.
 
-## Step 5 — Run the Test
+**iOS** (`ios/MeshSync/Info.plist`):
+```xml
+<key>NSBluetoothAlwaysUsageDescription</key>
+<string>MeshSync uses Bluetooth to relay emergency reports to nearby devices when there is no internet connection.</string>
+<key>UIBackgroundModes</key>
+<array>
+  <string>bluetooth-central</string>
+  <string>bluetooth-peripheral</string>
+</array>
+```
 
-1. On **both** phones, tap **Start**.
-2. Watch the on-screen log. Within roughly 10–20 seconds (based on the scan interval in `constants.ts`), you should see something like:
-   ```
-   [10:42:01] Starting as device: test-device-a1b2c3
-   [10:42:01] Scanning + advertising started.
-   [10:42:14] Received data from test-device-d4e5f6: "hello from test-device-d4e5f6"
-   ```
-3. If **both** phones show a "Received data from ..." line referencing the *other* phone's ID, two-way discovery and data exchange is working — that's the core mesh mechanism validated in isolation.
+## Wiring It Into the App
 
-## Step 6 — Sanity-Check With a Third-Party BLE Scanner (Recommended)
+```ts
+// App.tsx (simplified)
+import { PeerDiscoveryManager } from "./ble/peerDiscoveryManager";
+import { ChunkReassembler } from "./ble/chunking";
+import { mergeIncomingReports } from "./sync/crdtEngine"; // your CRDT module
 
-Before trusting your own app's logs, install **nRF Connect for Mobile** (free, by Nordic Semiconductor) on a third device or one of your test phones. Use it to independently scan and confirm:
-- Your device actually advertises the `MESHSYNC_SERVICE_UUID` from `constants.ts`
-- The advertisement is visible and connectable
+const reassembler = new ChunkReassembler();
 
-This separates "is my BLE code broken" from "is my phone's Bluetooth/OS broken" — genuinely useful for debugging, since BLE issues are often OS/permission-related rather than code bugs.
+const peerDiscovery = new PeerDiscoveryManager(
+  myDeviceId,
+  myRole, // 'civilian' | 'responder'
+  async (peerId, rawPayload) => {
+    // rawPayload may be one chunk or a full small payload -- if you're
+    // chunking, feed it through reassembler.addChunk() first and only
+    // proceed once it returns non-null.
+    const reports = JSON.parse(rawPayload);
+    await mergeIncomingReports(reports); // hands off to your CRDT logic
+  }
+);
 
-## What Success at This Stage Actually Proves
+await peerDiscovery.start();
+```
 
-- Advertising works on Android
-- Scanning and filtering by service UUID works
-- A GATT connection can be established and a characteristic read
-- Your chunking/reassembly logic round-trips correctly (once you test payloads larger than one MTU)
+Whenever the local CRDT state changes (a new report created, or a merge completes), call:
 
-## What This Test Does NOT Yet Prove
+```ts
+peerDiscovery.updateLocalPayload(JSON.stringify(currentLocalReports));
+```
 
-- iOS peripheral advertising (flagged as a known risk — needs separate native-module testing)
-- Behavior with 3+ devices simultaneously (multi-hop gossip routing)
-- Background-mode scanning reliability (this test only validates foreground use)
-- Real-world range and interference (test in an open area vs. a building with walls, since BLE range varies significantly)
+so newly-connecting peers always pull the freshest version.
 
-## Suggested Order of Escalation
+## Known Implementation Risks (Document These in Your SRS Risk Register)
 
-1. Two phones, foreground, same room (this guide) — validates the core mechanism
-2. Two phones, foreground, increasing distance — validates real-world range
-3. Three phones — validates gossip relay (does phone C receive phone A's data via phone B?)
-4. Two phones, one backgrounded — validates background scanning behavior
-5. Add iOS once the native peripheral bridge is built
-
-Each stage is a small, isolated experiment — don't try to validate all of this at once, since a failure at stage 3 is much easier to diagnose if stages 1–2 are already confirmed working.
+1. **iOS peripheral advertising is not well supported by `react-native-ble-advertiser`.** A native Swift bridge using `CBPeripheralManager` is realistically required for full two-way discovery on iOS. Budget time for this as a separate spike — it's the single highest-risk technical item in the whole mesh layer.
+2. **BLE connection limits.** Most phones can only maintain a handful of simultaneous BLE connections (varies by chipset, often 4-7). The scan-connect-pull-disconnect pattern in `scanner.ts` (rather than holding connections open) is deliberate, to avoid hitting this ceiling in a crowded mesh.
+3. **RSSI-based distance is approximate.** `estimateDistanceMeters()` is noisy -- expect ±30-50% error in real conditions. This is acceptable for the radar plot's rough "nearby" visualization, but should never be used for anything safety-critical.
+4. **Android 12+ runtime permission changes.** `BLUETOOTH_SCAN` and `BLUETOOTH_ADVERTISE` are runtime-requestable permissions on Android 12+, separate from the older `ACCESS_FINE_LOCATION` requirement on Android 11 and below -- your permission-request flow needs to branch by OS version.
